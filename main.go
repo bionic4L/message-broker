@@ -3,6 +3,7 @@ package main
 import (
 	"container/list"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -10,6 +11,13 @@ import (
 	"strings"
 	"sync"
 	"time"
+)
+
+var (
+	ErrQueueEmpty     = errors.New("queue is empty")
+	ErrBadTimeout     = errors.New("bad timeout")
+	ErrBadQueuePath   = errors.New("bad queue path")
+	ErrWaiterInactive = errors.New("waiter inactive")
 )
 
 // Waiter ожидающий ответа клиент
@@ -75,20 +83,20 @@ func (b *Broker) Put(name, msg string) {
 }
 
 // Get получение первого сообщения из очереди *name*
-func (b *Broker) Get(name string) (string, bool) {
+func (b *Broker) Get(name string) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	q := b.getQueue(name)
 	if len(q.messages) == 0 {
-		return "", false
+		return "", ErrQueueEmpty
 	}
 
 	msg := q.messages[0]
 
 	q.messages = q.messages[1:]
 
-	return msg, true
+	return msg, nil
 }
 
 // wait добавление ожидающего ответа
@@ -105,38 +113,38 @@ func (b *Broker) wait(name string) *Waiter {
 }
 
 // cancel удаление ожидающего ответа
-func (b *Broker) cancel(name string, w *Waiter) bool {
+func (b *Broker) cancel(name string, w *Waiter) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	if !w.active {
-		return false
+		return ErrWaiterInactive
 	}
 
 	q := b.getQueue(name)
 	q.Waiters.Remove(w.elem)
 	w.active = false
 
-	return true
+	return nil
 }
 
 // validateTimeout валидация таймаута в секунды
-func validateTimeout(v string) (time.Duration, bool) {
+func validateTimeout(v string) (time.Duration, error) {
 	n, err := strconv.Atoi(v)
 	if err != nil || n < 0 {
-		return 0, false
+		return 0, ErrBadTimeout
 	}
 
-	return time.Duration(n) * time.Second, true
+	return time.Duration(n) * time.Second, nil
 }
 
 // getQueueName получение имени очереди из запроса
-func getQueueName(path string) (string, bool) {
+func getQueueName(path string) (string, error) {
 	if len(path) < 2 || strings.Contains(path[1:], "/") {
-		return "", false
+		return "", ErrBadQueuePath
 	}
 
-	return path[1:], true
+	return path[1:], nil
 }
 
 // writeStatus возвращение кода ответа запроса
@@ -160,7 +168,7 @@ func handlePut(w http.ResponseWriter, r *http.Request, b *Broker, queueName stri
 
 // handleGet обработчик GET-запросов
 func handleGet(w http.ResponseWriter, r *http.Request, b *Broker, queueName string) {
-	if msg, ok := b.Get(queueName); ok {
+	if msg, err := b.Get(queueName); err == nil {
 		_, _ = w.Write([]byte(msg))
 
 		return
@@ -173,8 +181,8 @@ func handleGet(w http.ResponseWriter, r *http.Request, b *Broker, queueName stri
 		return
 	}
 
-	timeout, ok := validateTimeout(timeoutRaw)
-	if !ok {
+	timeout, err := validateTimeout(timeoutRaw)
+	if err != nil {
 		writeStatus(w, http.StatusBadRequest)
 
 		return
@@ -188,7 +196,7 @@ func handleGet(w http.ResponseWriter, r *http.Request, b *Broker, queueName stri
 	case msg := <-waiter.ch:
 		_, _ = w.Write([]byte(msg))
 	case <-ctx.Done():
-		if b.cancel(queueName, waiter) {
+		if err := b.cancel(queueName, waiter); err == nil {
 			writeStatus(w, http.StatusNotFound)
 			return
 		}
@@ -201,8 +209,8 @@ func NewHandler(b *Broker) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		queueName, ok := getQueueName(r.URL.Path)
-		if !ok {
+		queueName, err := getQueueName(r.URL.Path)
+		if err != nil {
 			writeStatus(w, http.StatusNotFound)
 
 			return
